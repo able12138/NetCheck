@@ -4,7 +4,7 @@ set -e
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$PROJ/src"
 OUT="$PROJ/build/uishot"
-DIR="${1:-/tmp/netcheck_ui}"
+DIR="${1:-$(mktemp -d -t netcheck_ui.XXXXXX)}"
 mkdir -p "$PROJ/build" "$DIR"
 
 FILES=()

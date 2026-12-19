@@ -10,6 +10,7 @@ struct InfoView: View {
             VStack(alignment: .leading, spacing: 16) {
                 basicPanel
                 exitPanel
+                natPanel
                 latencyPanel
             }
             .padding(20)
@@ -99,6 +100,93 @@ struct InfoView: View {
         }
     }
 
+    // MARK: NAT 类型检测
+
+    private var natPanel: some View {
+        CardBox(title: "NAT 类型检测（STUN / UDP）", icon: "arrow.triangle.branch") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await net.checkNAT() }
+                    } label: {
+                        Label(net.natChecking ? "检测中…" : "检测 NAT 类型", systemImage: "network.badge.shield.half.filled")
+                    }
+                    .disabled(net.natChecking)
+
+                    if net.nat.type != .notTested {
+                        Pill(text: net.nat.type.rawValue, color: natColor(net.nat.type))
+                    }
+                    if net.nat.isCGNAT {
+                        Pill(text: "CGNAT 大内网", color: .orange)
+                    }
+                    Spacer()
+                    if !net.natStatus.isEmpty {
+                        Text(net.natStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                if net.nat.type == .notTested {
+                    Text(net.nat.type.shortHint)
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(net.nat.type.shortHint)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider().padding(.vertical, 2)
+                    if !net.nat.localIP.isEmpty {
+                        KV(k: "本地 UDP 地址", v: net.nat.localPort > 0 ? "\(net.nat.localIP):\(net.nat.localPort)" : net.nat.localIP, mono: true)
+                    }
+                    if !net.nat.mappedIP.isEmpty {
+                        KV(k: "公网映射地址", v: "\(net.nat.mappedIP):\(net.nat.mappedPort)", mono: true)
+                    }
+                    if !net.nat.secondaryMappedIP.isEmpty {
+                        KV(k: "对照映射地址", v: "\(net.nat.secondaryMappedIP):\(net.nat.secondaryMappedPort)", mono: true)
+                    }
+                    if !net.nat.mappingBehavior.isEmpty {
+                        KV(k: "映射行为", v: net.nat.mappingBehavior)
+                    }
+                    if !net.nat.filteringBehavior.isEmpty {
+                        KV(k: "过滤行为", v: net.nat.filteringBehavior)
+                    }
+                    if !net.nat.primaryServer.isEmpty {
+                        KV(k: "主 STUN 节点", v: net.nat.primaryServer, mono: true)
+                    }
+                    if !net.nat.secondaryServer.isEmpty {
+                        KV(k: "对照 STUN 节点", v: net.nat.secondaryServer, mono: true)
+                    }
+                    if !net.nat.multiNATNote.isEmpty {
+                        Text("⚠️ " + net.nat.multiNATNote)
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                    if !net.nat.steps.isEmpty {
+                        DisclosureGroup("探测步骤明细（\(net.nat.steps.count) 条）") {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(Array(net.nat.steps.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    private func natColor(_ t: NATType) -> Color {
+        switch t.severityColorName {
+        case "green": return .green
+        case "blue": return .blue
+        case "yellow": return .yellow
+        case "orange": return .orange
+        case "red": return .red
+        default: return .secondary
+        }
+    }
+
     // MARK: 延迟矩阵
 
     private var latencyPanel: some View {
@@ -168,6 +256,21 @@ struct InfoView: View {
         var s = "【网络诊断报告】\n网关：\(net.profile.gateway)\nDNS：\(net.profile.dns.joined(separator: ", "))\n代理：\(net.profile.proxyInfo)\n"
         if !net.profile.exitIPList.isEmpty {
             s += "公网出口：" + net.profile.exitIPList.joined(separator: ", ") + "\n"
+        }
+        if net.nat.type != .notTested {
+            s += "NAT 类型：\(net.nat.type.rawValue)\n"
+            if !net.nat.mappedIP.isEmpty {
+                s += "公网映射：\(net.nat.mappedIP):\(net.nat.mappedPort)\n"
+            }
+            if !net.nat.mappingBehavior.isEmpty {
+                s += "映射行为：\(net.nat.mappingBehavior)\n"
+            }
+            if !net.nat.filteringBehavior.isEmpty {
+                s += "过滤行为：\(net.nat.filteringBehavior)\n"
+            }
+            if !net.nat.multiNATNote.isEmpty {
+                s += "多层 NAT 提示：\(net.nat.multiNATNote)\n"
+            }
         }
         s += "\n延迟矩阵：\n"
         for p in net.probes {

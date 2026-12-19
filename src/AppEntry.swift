@@ -10,16 +10,27 @@ struct NetCheckApp: App {
         WindowGroup("网络体检") {
             ContentView(app: app)
                 .frame(minWidth: 900, minHeight: 620)
-                .task { speed.start(ifName: NetSpeedMonitor.defaultInterface()) }
+                .task {
+                    if showMenuBarSpeed && !speed.isRunning {
+                        speed.start()
+                    }
+                }
+                .onChange(of: showMenuBarSpeed) { _, enabled in
+                    if enabled {
+                        if !speed.isRunning { speed.start() }
+                    } else {
+                        speed.stop()
+                    }
+                }
         }
         .defaultSize(width: 1100, height: 730)
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
 
-        // 菜单栏实时网速（对位电脑管家的加速球）
-        MenuBarExtra {
-            MenuPanel(app: app, speed: speed)
+        // 菜单栏实时网速（对位电脑管家的加速球，可通过弹出面板关闭）
+        MenuBarExtra(isInserted: $showMenuBarSpeed) {
+            MenuPanel(app: app, speed: speed, showMenuBarSpeed: $showMenuBarSpeed)
         } label: {
             MenuBarLabel(speed: speed)
         }
@@ -47,7 +58,8 @@ struct SettingsView: View {
                 Stepper("并发连接数：\(connections)", value: $connections, in: 2 ... 16)
             }
             Section("界面") {
-                Text("菜单栏显示的 ↓ / ↑ 为实时收发速率，每秒采样一次默认网卡（无需测速即可看到真实流量）。")
+                Toggle("在顶部通知栏（菜单栏）显示实时网速", isOn: $showMenuBarSpeed)
+                Text("菜单栏显示的 ↓ / ↑ 为实时收发速率，每秒采样一次活跃出口网卡（无需测速即可看到真实流量）。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("说明") {

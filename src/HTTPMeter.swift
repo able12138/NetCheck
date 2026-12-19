@@ -18,6 +18,9 @@ final class HTTPMeter: NSObject, URLSessionDownloadDelegate, URLSessionDataDeleg
     private var targetURL: URL?
     private var uploadBody: Data?
     private var lastEmit = Date.distantPast
+    private var respawnCount = 0
+    private let maxRespawns = 1000
+    private var initialHostIsRestricted = false
 
     // 诊断信息（界面不显示，自检时打印）
     private(set) var errors: [String] = []
@@ -64,15 +67,18 @@ final class HTTPMeter: NSObject, URLSessionDownloadDelegate, URLSessionDataDeleg
 
     private func measure(url: URL, seconds: Double, connections: Int, mode: Mode,
                          useRange: Bool, progress: ((Int64) -> Void)?) async -> (mbps: Double, bytes: Int64) {
+        guard NetValidate.isSafeHTTPURL(url) else { return (0, 0) }
         self.mode = mode
         self.useRange = useRange
         self.targetURL = url
+        self.initialHostIsRestricted = url.host.map { NetValidate.isRestrictedRedirectHost($0) } ?? true
         self.progressHandler = progress
         sync {
             bytesByTask.removeAll()
             total = 0
             finished = false
             tasks.removeAll()
+            respawnCount = 0
         }
 
         let cfg = URLSessionConfiguration.ephemeral
@@ -81,6 +87,8 @@ final class HTTPMeter: NSObject, URLSessionDownloadDelegate, URLSessionDataDeleg
         cfg.timeoutIntervalForResource = seconds + 20
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
 
         let started = Date()
@@ -187,21 +195,43 @@ final class HTTPMeter: NSObject, URLSessionDownloadDelegate, URLSessionDataDeleg
         try? FileManager.default.removeItem(at: location)
     }
 
+    func urlSession(_ s: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let nextURL = request.url, NetValidate.isSafeHTTPURL(nextURL) else {
+            completionHandler(nil)
+            return
+        }
+        if !initialHostIsRestricted, let host = nextURL.host, NetValidate.isRestrictedRedirectHost(host) {
+            sync { errors.append("拒绝重定向至受限地址: \(host)") }
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
     func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let code = (task.response as? HTTPURLResponse)?.statusCode {
+        let code = (task.response as? HTTPURLResponse)?.statusCode
+        if let code {
             sync { if !statusCodes.contains(code) { statusCodes.append(code) } }
         }
         if let e = error {
             let ns = e as NSError
             if ns.code != NSURLErrorCancelled {
                 sync { errors.append("\(task.taskIdentifier): \(ns.domain)#\(ns.code) \(ns.localizedDescription)") }
-                return
             }
+            return
         }
-        guard mode == .upload || !useRange, error == nil, Date() < stopAt else { return }
+        // 仅在 HTTP 2xx 且确实传输了数据时补发任务，防止 403/404/429 或空响应引发死循环
+        guard let httpCode = code, (200...299).contains(httpCode) else { return }
+        let transferred = sync { bytesByTask[task.taskIdentifier] ?? 0 }
+        guard transferred > 0 || task.countOfBytesReceived > 0 || task.countOfBytesSent > 0 else { return }
+        guard mode == .upload || !useRange, Date() < stopAt else { return }
         guard let url = targetURL else { return }
         let nt: URLSessionTask? = sync {
-            if finished { return nil }
+            if finished || respawnCount >= maxRespawns { return nil }
+            respawnCount += 1
             var r = URLRequest(url: url)
             r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
                        forHTTPHeaderField: "User-Agent")

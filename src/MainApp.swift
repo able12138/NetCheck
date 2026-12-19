@@ -272,9 +272,9 @@ final class AppModel: ObservableObject {
 
     private func fillExit(_ r: inout SpeedRun) async {
         if !r.exitIP.isEmpty { return }
-        if let ip = await HTTP.fetch(URL(string: "http://ip.3322.net")!, timeout: 6)?
+        if let ip = await HTTP.fetch(URL(string: "https://ip.3322.net")!, timeout: 6, maxBytes: 4096)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-            ip.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
+            NetValidate.isValidIPv4(ip) {
             r.exitIP = ip
         }
     }
@@ -393,6 +393,7 @@ final class AppModel: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var app: AppModel
+    @AppStorage("showMenuBarSpeed") private var showMenuBarSpeed = true
 
     var body: some View {
         NavigationSplitView {
@@ -408,11 +409,15 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 205, ideal: 240, max: 300)
             .listStyle(.sidebar)
             .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     Divider()
+                    Toggle("菜单栏显示网速", isOn: $showMenuBarSpeed)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .font(.caption2)
                     Text("面向国内网络环境")
                         .font(.caption2).foregroundStyle(.secondary)
-                    Text(verbatim: "v1.1 · 本机原生工具")
+                    Text(verbatim: "v1.2 · 本机原生工具")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 12)

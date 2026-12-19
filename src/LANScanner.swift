@@ -31,6 +31,7 @@ final class LANScanner: ObservableObject {
     }
 
     private func cidrFor(_ iface: String) async -> String? {
+        guard NetValidate.isSafeInterfaceName(iface) else { return nil }
         let out = await Shell.run("/sbin/ifconfig", [iface], timeout: 8).out
         var ip = "", mask = ""
         for line in out.split(separator: "\n") {
@@ -51,39 +52,51 @@ final class LANScanner: ObservableObject {
         } else {
             maskN = mask.isEmpty ? 0xffffff00 : (ipv4ToInt(mask) ?? 0xffffff00)
         }
+        let prefix = maskN.nonzeroBitCount
+        // 大于 /22 的子网默认收敛为当前主机所在 /24，避免误扫过多地址
+        if prefix < 22 || prefix > 30 {
+            let net24 = ipN & 0xffffff00
+            return intToIPv4(net24) + "/24"
+        }
         let net = ipN & maskN
-        return intToIPv4(net) + "/" + String(maskN.nonzeroBitCount)
+        return intToIPv4(net) + "/" + String(prefix)
     }
 
     private func ipv4ToInt(_ s: String) -> UInt32? {
-        let parts = s.split(separator: ".").compactMap { UInt32($0) }
-        guard parts.count == 4 else { return nil }
-        return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+        NetValidate.ipv4ToUInt32(s)
     }
 
     private func intToIPv4(_ v: UInt32) -> String {
-        "\((v >> 24) & 0xff).\((v >> 16) & 0xff).\((v >> 8) & 0xff).\(v & 0xff)"
+        NetValidate.uint32ToIPv4(v)
     }
 
     func selfIPv4() async -> String {
-        let out = await Shell.run("/sbin/route", ["-n", "get", "default"], timeout: 8).out
-        var iface = ""
-        for line in out.split(separator: "\n") where line.contains("interface:") {
-            iface = line.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
-        }
-        guard !iface.isEmpty else { return "" }
+        guard let iface = await safeDefaultInterface() else { return "" }
         let o2 = await Shell.run("/sbin/ifconfig", [iface], timeout: 8).out
         for line in o2.split(separator: "\n") {
             let s = line.trimmingCharacters(in: .whitespaces)
-            if s.hasPrefix("inet ") { return String(s.split(separator: " ")[1]) }
+            if s.hasPrefix("inet ") {
+                let parts = s.split(separator: " ")
+                if parts.count >= 2 { return String(parts[1]) }
+            }
         }
         return ""
+    }
+
+    private func safeDefaultInterface() async -> String? {
+        let out = await Shell.run("/sbin/route", ["-n", "get", "default"], timeout: 8).out
+        for line in out.split(separator: "\n") where line.contains("interface:") {
+            let iface = line.replacingOccurrences(of: "interface:", with: "").trimmingCharacters(in: .whitespaces)
+            return NetValidate.isSafeInterfaceName(iface) ? iface : nil
+        }
+        return nil
     }
 
     func defaultGateway() async -> String {
         let r = await Shell.run("/sbin/route", ["-n", "get", "default"], timeout: 8).out
         for line in r.split(separator: "\n") where line.contains("gateway:") {
-            return line.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+            let gw = line.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+            return NetValidate.isValidIP(gw) ? gw : ""
         }
         return ""
     }
@@ -99,7 +112,12 @@ final class LANScanner: ObservableObject {
         mdnsServices.removeAll()
         defer { running = false }
 
-        let cidr = custom?.isEmpty == false ? custom! : await detectSubnet()
+        let trimmedCustom = custom?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cidr = trimmedCustom.isEmpty ? await detectSubnet() : trimmedCustom
+        guard NetValidate.isValidIPv4CIDR(cidr, minPrefix: 22, maxPrefix: 30) else {
+            status = "网段格式无效：仅支持单播 IPv4 CIDR（前缀 /22–/30），如 192.168.1.0/24"
+            return
+        }
         subnet = cidr
         let selfIP = await selfIPv4()
         let gw = await defaultGateway()
@@ -190,13 +208,15 @@ final class LANScanner: ObservableObject {
     // MARK: 探测实现
 
     private func probeAlive(cidr: String) async -> [String] {
+        guard NetValidate.isValidIPv4CIDR(cidr, minPrefix: 22, maxPrefix: 30) else { return [] }
         if let bin = Shell.locate("fping") {
             // -p 25 关键：默认每主机间隔 1 秒，/24 会拖到 4 分钟；25ms 间隔约 3 秒扫完
-            let r = await Shell.run(bin, ["-a", "-g", cidr, "-t", "400", "-r", "0", "-p", "25", "-q"], timeout: 90)
+            // 将全部选项前置并在目标前加 --，防止参数解析歧义
+            let r = await Shell.run(bin, ["-a", "-g", "-t", "400", "-r", "0", "-p", "25", "-q", "--", cidr], timeout: 90)
             var ips: [String] = []
             for line in r.combined.split(separator: "\n") {
                 let s = line.trimmingCharacters(in: .whitespaces)
-                if s.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil { ips.append(s) }
+                if NetValidate.isValidIPv4(s) { ips.append(s) }
             }
             if !ips.isEmpty { return ips }
         }
@@ -205,18 +225,24 @@ final class LANScanner: ObservableObject {
     }
 
     private func pingSweep(cidr: String) async -> [String] {
-        guard let slash = cidr.firstIndex(of: "/"), let prefix = Int(cidr[cidr.index(after: slash)...]) else { return [] }
-        guard prefix >= 24 else { return [] }   // 大网段只用 fping
+        guard NetValidate.isValidIPv4CIDR(cidr, minPrefix: 24, maxPrefix: 30),
+              let slash = cidr.firstIndex(of: "/"),
+              let prefix = Int(cidr[cidr.index(after: slash)...]) else { return [] }
         let base = String(cidr[..<slash])
         guard let baseInt = ipv4ToInt(base) else { return [] }
-        let count = prefix == 24 ? 254 : (1 << (32 - prefix)) - 2
+        let mask: UInt32 = ~UInt32(0) << (32 - prefix)
+        let networkBase = baseInt & mask
+        let count = (1 << (32 - prefix)) - 2
+        guard count > 0 else { return [] }
         var alive: [String] = []
         await withTaskGroup(of: String?.self) { group in
             var launched = 0
             let conc = 48
             func add(_ g: inout TaskGroup<String?>, _ host: UInt32) {
                 g.addTask {
-                    let ip = LANScanner.intToIPv4Static(baseInt + host)
+                    let addr64 = UInt64(networkBase) + UInt64(host)
+                    guard addr64 <= UInt64(UInt32.max) else { return nil }
+                    let ip = LANScanner.intToIPv4Static(UInt32(addr64))
                     var ok = await LANScanner.tcpReachable(ip: ip, port: 80)
                     if !ok { ok = await LANScanner.icmpReachable(ip) }
                     return ok ? ip : nil
@@ -233,11 +259,12 @@ final class LANScanner: ObservableObject {
     }
 
     nonisolated static func intToIPv4Static(_ v: UInt32) -> String {
-        "\((v >> 24) & 0xff).\((v >> 16) & 0xff).\((v >> 8) & 0xff).\(v & 0xff)"
+        NetValidate.uint32ToIPv4(v)
     }
 
     nonisolated static func icmpReachable(_ ip: String) async -> Bool {
-        let r = await Shell.run("/sbin/ping", ["-c", "1", "-W", "400", "-t", "1", ip], timeout: 3)
+        guard NetValidate.isValidIPv4(ip) else { return false }
+        let r = await Shell.run("/sbin/ping", ["-c", "1", "-W", "400", "-t", "1", "--", ip], timeout: 3)
         return r.code == 0
     }
 
@@ -274,6 +301,7 @@ final class LANScanner: ObservableObject {
     }
 
     nonisolated static func reverseDNS(_ ip: String) async -> String {
+        guard NetValidate.isValidIPv4(ip) else { return "" }
         let r = await Shell.run("/usr/bin/dig", ["-x", ip, "+short", "+time=1", "+tries=1"], timeout: 4)
         for line in r.out.split(separator: "\n") {
             var s = line.trimmingCharacters(in: .whitespaces)
@@ -309,9 +337,10 @@ final class LANScanner: ObservableObject {
             let s = String(line)
             guard let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
                   let ipR = Range(m.range(at: 1), in: s), let macR = Range(m.range(at: 2), in: s) else { continue }
+            let ip = String(s[ipR])
             let mac = String(s[macR])
-            if mac.contains("incomplete") { continue }
-            map[String(s[ipR])] = mac
+            if mac.contains("incomplete") || !NetValidate.isValidIPv4(ip) { continue }
+            map[ip] = mac
         }
         return map
     }
@@ -385,7 +414,7 @@ func tcpConnectSync(ip: String, port: UInt16, timeoutMs: Int32) -> Bool {
     guard fd >= 0 else { return false }
     defer { close(fd) }
     let flags = fcntl(fd, F_GETFL, 0)
-    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return false }
     var addr = sockaddr_in()
     addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     addr.sin_family = sa_family_t(AF_INET)
@@ -399,10 +428,13 @@ func tcpConnectSync(ip: String, port: UInt16, timeoutMs: Int32) -> Bool {
     if r == 0 { return true }
     if errno != EINPROGRESS { return false }
     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-    let pr = poll(&pfd, 1, timeoutMs)
+    var pr: Int32 = 0
+    repeat {
+        pr = poll(&pfd, 1, timeoutMs)
+    } while pr < 0 && errno == EINTR
     guard pr > 0 else { return false }
     var soErr: Int32 = 0
     var len = socklen_t(MemoryLayout<Int32>.size)
-    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+    guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 else { return false }
     return soErr == 0
 }

@@ -10,7 +10,7 @@ swiftc -parse-as-library -O \
     -target x86_64-apple-macos14.0 \
     -framework Foundation -framework CoreWLAN -framework CoreLocation -framework AppKit \
     "$SRC/Shell.swift" "$SRC/Models.swift" "$SRC/HTTPMeter.swift" "$SRC/SpeedEngines.swift" \
-    "$SRC/Nodes.swift" "$SRC/WiFiEngine.swift" "$SRC/LANScanner.swift" "$SRC/NetInfo.swift" \
+    "$SRC/Nodes.swift" "$SRC/WiFiEngine.swift" "$SRC/LANScanner.swift" "$SRC/NATDetector.swift" "$SRC/NetInfo.swift" \
     "$SRC/OUI.swift" "$PROJ/tools/selftest.swift" \
     -o "$OUT"
 

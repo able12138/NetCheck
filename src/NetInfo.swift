@@ -9,6 +9,9 @@ final class NetInfoCenter: ObservableObject {
     @Published var busy = false
     @Published var status = "就绪"
     @Published var exitChecking = false
+    @Published var nat = NATResult()
+    @Published var natChecking = false
+    @Published var natStatus = ""
 
     // MARK: 基础信息
 
@@ -72,7 +75,8 @@ final class NetInfoCenter: ObservableObject {
     func gateway() async -> String {
         let r = await Shell.run("/sbin/route", ["-n", "get", "default"], timeout: 10)
         for line in r.out.split(separator: "\n") where line.contains("gateway:") {
-            return line.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+            let gw = line.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
+            return NetValidate.isValidIP(gw) ? gw : ""
         }
         return ""
     }
@@ -124,7 +128,7 @@ final class NetInfoCenter: ObservableObject {
 
     private func queryExit(plain: Bool) async -> ExitSample? {
         if plain {
-            guard let ip = await plainText(url: "http://ip.3322.net") else { return nil }
+            guard let ip = await plainText(url: "https://ip.3322.net") else { return nil }
             return ExitSample(ip: ip, region: "", isp: "", source: "ip.3322.net")
         }
         // cip.cc：IP / 地址（同一行还带运营商、数据二）
@@ -173,15 +177,10 @@ final class NetInfoCenter: ObservableObject {
     }
 
     private func plainText(url: String) async -> String? {
-        guard let u = URL(string: url) else { return nil }
-        var r = URLRequest(url: u)
-        r.timeoutInterval = 8
-        do {
-            let (d, _) = try await URLSession.shared.data(for: r)
-            let s = String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if s.range(of: #"^\d+\.\d+\.\d+\.\d+$"#, options: .regularExpression) != nil { return s }
-            return nil
-        } catch { return nil }
+        guard let u = URL(string: url),
+              let txt = await HTTP.fetch(u, timeout: 8, maxBytes: 4096) else { return nil }
+        let s = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NetValidate.isValidIPv4(s) ? s : nil
     }
 
     private func firstMatch(_ text: String, _ pattern: String) -> String? {
@@ -189,6 +188,23 @@ final class NetInfoCenter: ObservableObject {
               let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: text) else { return nil }
         return String(text[r]).trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: NAT 类型检测（STUN UDP）
+
+    func checkNAT() async {
+        guard !natChecking else { return }
+        natChecking = true
+        natStatus = "准备 STUN 探测…"
+        defer { natChecking = false }
+        let gw = profile.gateway.isEmpty ? await gateway() : profile.gateway
+        let res = await NATDetector.detect(defaultGateway: gw) { [weak self] msg in
+            Task { @MainActor in
+                self?.natStatus = msg
+            }
+        }
+        nat = res
+        natStatus = "检测完成：\(res.type.rawValue)"
     }
 
     // MARK: 延迟矩阵
@@ -215,14 +231,16 @@ final class NetInfoCenter: ObservableObject {
         if quick {
             targets = Array(targets.filter { ["223.5.5.5", "119.29.29.29", "www.baidu.com"].contains($0.target) })
         }
-        if !profile.gateway.isEmpty { targets.insert((profile.gateway, "本机网关（局域网）", "第一跳"), at: 0) }
+        if !profile.gateway.isEmpty, NetValidate.isValidIP(profile.gateway) {
+            targets.insert((profile.gateway, "本机网关（局域网）", "第一跳"), at: 0)
+        }
         probes = []
         var results: [LatencyProbe] = []
         let count = quick ? "3" : "5"
         for (i, t) in targets.enumerated() {
             status = "延迟测试 \(i + 1)/\(targets.count)：\(t.label)"
             var p = LatencyProbe(target: t.target, label: t.label, group: t.group)
-            let r = await Shell.run("/sbin/ping", ["-c", count, "-i", "0.3", "-W", "800", "-t", "5", t.target], timeout: 20)
+            let r = await Shell.run("/sbin/ping", ["-c", count, "-i", "0.3", "-W", "800", "-t", "5", "--", t.target], timeout: 20)
             let text = r.out
             if let loss = firstMatch(text, #"([\d.]+)% packet loss"#) { p.lossPct = Double(loss) ?? 100 }
             if let m = firstMatch(text, #"round-trip min/avg/max/stddev = ([\d./]+)"#) {

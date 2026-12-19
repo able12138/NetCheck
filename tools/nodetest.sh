@@ -14,4 +14,6 @@ swiftc -parse-as-library -O \
     "$PROJ/tools/nodetest.swift" \
     -o "$OUT"
 
-script -q /tmp/netcheck_nodetest.log "$OUT" "$@"
+LOG="$(mktemp -t netcheck_nodetest.XXXXXX)"
+trap 'rm -f "$LOG"' EXIT
+script -q "$LOG" "$OUT" "$@"

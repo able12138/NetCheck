@@ -1,27 +1,179 @@
 import Foundation
 
-/// 极简 HTTP 辅助（目录列举解析 / HEAD 探测）
+/// 受限重定向代理：仅允许 http/https，并阻止公网请求重定向至回环/内网/链路本地地址
+private final class SafeRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let initialHostIsRestricted: Bool
+
+    init(initialHostIsRestricted: Bool) {
+        self.initialHostIsRestricted = initialHostIsRestricted
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let nextURL = request.url, NetValidate.isSafeHTTPURL(nextURL) else {
+            completionHandler(nil)
+            return
+        }
+        if !initialHostIsRestricted, let host = nextURL.host, NetValidate.isRestrictedRedirectHost(host) {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
+/// 流式定长 HTTP 读取器：达到 maxBytes 立即取消任务，避免大响应撑爆内存
+private final class BoundedFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxBytes: Int
+    private let initialHostIsRestricted: Bool
+    private var data = Data()
+    private var response: HTTPURLResponse?
+    private var continuation: CheckedContinuation<(Data, HTTPURLResponse?), Error>?
+    private var session: URLSession?
+    private var resumed = false
+
+    init(maxBytes: Int, initialHostIsRestricted: Bool) {
+        self.maxBytes = max(1, maxBytes)
+        self.initialHostIsRestricted = initialHostIsRestricted
+    }
+
+    func fetch(_ request: URLRequest) async throws -> (Data, HTTPURLResponse?) {
+        let cfg = HTTP.makeEphemeralConfig(timeout: request.timeoutInterval)
+        return try await withCheckedThrowingContinuation { cont in
+            let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+            lock.lock()
+            self.continuation = cont
+            self.session = s
+            lock.unlock()
+            s.dataTask(with: request).resume()
+        }
+    }
+
+    private func finish(_ result: Result<(Data, HTTPURLResponse?), Error>, cancelSession: Bool) {
+        lock.lock()
+        guard !resumed else { lock.unlock(); return }
+        resumed = true
+        let cont = continuation
+        let s = session
+        continuation = nil
+        session = nil
+        lock.unlock()
+        if cancelSession {
+            s?.invalidateAndCancel()
+        } else {
+            s?.finishTasksAndInvalidate()
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let nextURL = request.url, NetValidate.isSafeHTTPURL(nextURL) else {
+            completionHandler(nil)
+            return
+        }
+        if !initialHostIsRestricted, let host = nextURL.host, NetValidate.isRestrictedRedirectHost(host) {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        self.response = response as? HTTPURLResponse
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        var reachedCap = false
+        var snapshot = Data()
+        var resp: HTTPURLResponse?
+        lock.lock()
+        let remaining = maxBytes - data.count
+        if remaining > 0 {
+            data.append(chunk.prefix(remaining))
+        }
+        if data.count >= maxBytes {
+            reachedCap = true
+            snapshot = data
+            resp = response
+        }
+        lock.unlock()
+        if reachedCap {
+            dataTask.cancel()
+            finish(.success((snapshot, resp)), cancelSession: true)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            let ns = error as NSError
+            if ns.code == NSURLErrorCancelled {
+                lock.lock(); let done = resumed; lock.unlock()
+                if done { return }
+            }
+            finish(.failure(error), cancelSession: false)
+            return
+        }
+        lock.lock()
+        let snapshot = data
+        let resp = response
+        lock.unlock()
+        finish(.success((snapshot, resp)), cancelSession: false)
+    }
+}
+
+/// 极简 HTTP 辅助（目录列举解析 / HEAD 探测；全部使用 ephemeral 会话、无 Cookie/缓存、受限重定向与流式上限）
 enum HTTP {
     static let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15"
+    private static let redirectDelegate = SafeRedirectDelegate(initialHostIsRestricted: false)
+    private static let ephemeralSession: URLSession = {
+        let cfg = makeEphemeralConfig(timeout: 20)
+        return URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
+    }()
+
+    static func makeEphemeralConfig(timeout: TimeInterval) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = max(timeout + 5, 10)
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        return cfg
+    }
 
     static func fetch(_ url: URL, timeout: Double = 20, maxBytes: Int = 2_000_000) async -> String? {
+        guard NetValidate.isSafeHTTPURL(url), maxBytes > 0 else { return nil }
         var r = URLRequest(url: url)
         r.timeoutInterval = timeout
         r.setValue(ua, forHTTPHeaderField: "User-Agent")
+        let initialRestricted = url.host.map { NetValidate.isRestrictedRedirectHost($0) } ?? true
+        let fetcher = BoundedFetcher(maxBytes: maxBytes, initialHostIsRestricted: initialRestricted)
         do {
-            let (data, _) = try await URLSession.shared.data(for: r)
-            return String(data: data.prefix(maxBytes), encoding: .utf8)
+            let (data, _) = try await fetcher.fetch(r)
+            return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         } catch { return nil }
     }
 
     static func head(_ url: URL, timeout: Double = 12) async -> (code: Int, length: Int64, ms: Double)? {
+        guard NetValidate.isSafeHTTPURL(url) else { return nil }
         var r = URLRequest(url: url)
         r.httpMethod = "HEAD"
         r.timeoutInterval = timeout
         r.setValue(ua, forHTTPHeaderField: "User-Agent")
         let t0 = Date()
         do {
-            let (_, resp) = try await URLSession.shared.data(for: r)
+            let (_, resp) = try await ephemeralSession.data(for: r)
             let ms = Date().timeIntervalSince(t0) * 1000
             guard let h = resp as? HTTPURLResponse else { return nil }
             return (h.statusCode, h.expectedContentLength, ms)
@@ -30,13 +182,14 @@ enum HTTP {
 
     /// 取一组 URL 的首字节答复时间（用于节点延迟）
     static func ping(_ url: URL, timeout: Double = 8) async -> Double? {
+        guard NetValidate.isSafeHTTPURL(url) else { return nil }
         var r = URLRequest(url: url)
         r.httpMethod = "HEAD"
         r.timeoutInterval = timeout
         r.setValue(ua, forHTTPHeaderField: "User-Agent")
         let t0 = Date()
         do {
-            _ = try await URLSession.shared.data(for: r)
+            _ = try await ephemeralSession.data(for: r)
             return Date().timeIntervalSince(t0) * 1000
         } catch { return nil }
     }
@@ -107,12 +260,19 @@ enum NodeCatalog {
     /// 探测单个文件：一次 curl 同时拿到「最终地址 + 状态码 + 实收字节 + 响应头」
     /// - Range 请求被忽略（回 200 但仍吐数据）的镜像同样判为可用，并标注不支持断点
     static func probe(_ urlString: String, timeout: Double = 8) async -> ResolvedNode {
-        let curl = Shell.locate("curl") ?? "/usr/bin/curl"
-        let args = ["-sL", "-o", "/dev/null", "-m", "\(Int(timeout))",
+        guard NetValidate.isSafeHTTPURLString(urlString) else {
+            return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "非法测速地址")
+        }
+        guard let curl = Shell.locateSystem("curl") else {
+            return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "缺少系统 curl")
+        }
+        let args = ["-q", "-sL", "--max-redirs", "5",
+                    "--proto", "=http,https", "--proto-redir", "=http,https",
+                    "-o", "/dev/null", "-m", "\(Int(timeout))",
                     "--range", "0-524287", "-D", "-", "-A", HTTP.ua,
                     "-w", "\n##CODE=%{http_code} BYTES=%{size_download} FINAL=%{url_effective}",
-                    urlString]
-        let r = await Shell.run(curl, args, timeout: timeout + 6)
+                    "--", urlString]
+        let r = await Shell.run(curl, args, timeout: timeout + 6, maxBytes: 256 * 1024)
         let text = r.combined
         guard let line = text.split(separator: "\n").last(where: { $0.contains("##CODE=") }) else {
             let why = r.code == 28 ? "请求超时" : (r.code == 7 ? "节点不可达" : "无响应")
@@ -128,6 +288,16 @@ enum NodeCatalog {
         let code = Int(field("CODE")) ?? 0
         let bytes = Int64(field("BYTES")) ?? 0
         let final = field("FINAL")
+
+        let initialRestricted = URL(string: urlString)?.host.map { NetValidate.isRestrictedRedirectHost($0) } ?? true
+        if !final.isEmpty {
+            guard let fu = URL(string: final), NetValidate.isSafeHTTPURL(fu) else {
+                return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "重定向协议异常", finalURL: final)
+            }
+            if !initialRestricted, let fhost = fu.host, NetValidate.isRestrictedRedirectHost(fhost) {
+                return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "重定向至受限地址", finalURL: final)
+            }
+        }
 
         // 1) 206 + Content-Range → 支持断点，能拿到总大小
         if let re = try? NSRegularExpression(pattern: #"(?i)content-range:\s*bytes\s+\d+-\d+/(\d+)"#),
@@ -186,9 +356,14 @@ enum NodeCatalog {
     }
 
     private static func listing(_ urlString: String, timeout: Double = 10) async -> (html: String, code: Int) {
-        let curl = Shell.locate("curl") ?? "/usr/bin/curl"
-        let r = await Shell.run(curl, ["-sL", "-m", "\(Int(timeout))", "-A", HTTP.ua,
-                                       "-w", "\n##CODE=%{http_code}", urlString], timeout: timeout + 5)
+        guard NetValidate.isSafeHTTPURLString(urlString),
+              let curl = Shell.locateSystem("curl") else { return ("", 0) }
+        let args = ["-q", "-sL", "--max-redirs", "5",
+                    "--proto", "=http,https", "--proto-redir", "=http,https",
+                    "--max-filesize", "2097152",
+                    "-m", "\(Int(timeout))", "-A", HTTP.ua,
+                    "-w", "\n##CODE=%{http_code}", "--", urlString]
+        let r = await Shell.run(curl, args, timeout: timeout + 5, maxBytes: 2 * 1024 * 1024)
         let text = r.combined
         var code = 0
         if let line = text.split(separator: "\n").last(where: { $0.contains("##CODE=") }),
@@ -212,6 +387,9 @@ enum NodeCatalog {
             return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "目录内无可用 ISO")
         }
         let file = String(html[r])
+        guard NetValidate.isSafeFilename(file) else {
+            return ResolvedNode(url: "", sizeMB: 0, rangeOK: false, reason: "目录内文件名异常")
+        }
         let res = await probe(base + path + file)
         if !res.url.isEmpty { return res }
         return ResolvedNode(url: "", sizeMB: 0, rangeOK: false,
@@ -235,13 +413,16 @@ enum NodeCatalog {
         for v in Set(vers).sorted(by: >).prefix(4) {
             let (sub, c2) = await listing(base + "ubuntu-releases/\(v)/", timeout: 8)
             guard c2 == 200 else { continue }
-            let pats = [#"href="([^"]*desktop-amd64\.iso)""#,
-                        #"href="([^"]*live-server-amd64\.iso)""#]
+            let pats = [#"href="([^"/\\?#\s]+desktop-amd64\.iso)""#,
+                        #"href="([^"/\\?#\s]+live-server-amd64\.iso)""#]
             var candidates: [String] = []
             for p in pats {
                 guard let ire = try? NSRegularExpression(pattern: p) else { continue }
                 for m in ire.matches(in: sub, range: NSRange(sub.startIndex..., in: sub)) {
-                    if let r = Range(m.range(at: 1), in: sub) { candidates.append(String(sub[r])) }
+                    if let r = Range(m.range(at: 1), in: sub) {
+                        let f = String(sub[r])
+                        if NetValidate.isSafeFilename(f) { candidates.append(f) }
+                    }
                 }
             }
             let stable = candidates.filter { !$0.lowercased().contains("beta") && !$0.lowercased().contains("alpha") }

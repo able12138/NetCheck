@@ -20,6 +20,7 @@ final class WiFiEngine: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published var scanning = false
 
     private let locMgr = CLLocationManager()
+    private var monitorTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -132,19 +133,26 @@ final class WiFiEngine: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: 实时信号监视
 
     func startMonitoring(interval: Double = 1.0) {
+        monitorTask?.cancel()
         monitoring = true
         history.removeAll()
-        Task {
-            while monitoring {
-                await refresh()
-                history.append((Date(), link.rssi))
-                if history.count > 300 { history.removeFirst() }
-                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+        monitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.monitoring else { break }
+                await self.refresh()
+                guard !Task.isCancelled, self.monitoring else { break }
+                self.history.append((Date(), self.link.rssi))
+                if self.history.count > 300 { self.history.removeFirst() }
+                try? await Task.sleep(nanoseconds: UInt64(max(0.2, interval) * 1_000_000_000))
             }
         }
     }
 
-    func stopMonitoring() { monitoring = false }
+    func stopMonitoring() {
+        monitoring = false
+        monitorTask?.cancel()
+        monitorTask = nil
+    }
 
     // MARK: 信道分析
 
@@ -314,7 +322,8 @@ final class WiFiEngine: NSObject, ObservableObject, CLLocationManagerDelegate {
     /// 解析 802.11 信息元素判定加密方式
     /// （CWNetwork.supportsSecurity 在 macOS 15 上会大量误判，改为解析 RSN/WPA IE）
     nonisolated static func securityFromIE(_ data: Data?) -> String {
-        guard let d = data, d.count > 4 else { return "开放（无密码）" }
+        guard let raw = data, raw.count > 4 else { return "开放（无密码）" }
+        let d = Array(raw)
         var i = 0
         var hasRSN = false, hasWPA = false, privacy = false
         var sae = false, psk = false, dot1x = false, owe = false
@@ -323,7 +332,7 @@ final class WiFiEngine: NSObject, ObservableObject, CLLocationManagerDelegate {
             let len = Int(d[i + 1])
             let start = i + 2
             guard start + len <= d.count else { break }
-            let body = d.subdata(in: start ..< (start + len))
+            let body = Array(d[start ..< (start + len)])
 
             if id == 45, len >= 2 {                       // Capability Information
                 let cap = UInt16(body[0]) | (UInt16(body[1]) << 8)

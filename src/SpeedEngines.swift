@@ -42,7 +42,10 @@ enum OoklaEngine {
                     token: ProcessToken? = nil) async -> SpeedRun? {
         guard let bin = binaryPath else { return nil }
         var args: [String] = []
-        if let s = serverID, !s.isEmpty { args += ["-s", s] }
+        if let s = serverID, !s.isEmpty {
+            guard NetValidate.isDigitsOnly(s) else { return nil }
+            args += ["-s", s]
+        }
         if !download { args.append("--no-download") }
         if !upload { args.append("--no-upload") }
         args.append("--json")
@@ -75,10 +78,10 @@ enum OoklaEngine {
 /// Apple 官方 networkQuality 引擎（零安装，测 Apple 边缘节点，含响应性）
 enum NetworkQualityEngine {
 
-    static var available: Bool { Shell.locate("networkQuality") != nil }
+    static var available: Bool { Shell.locateSystem("networkQuality") != nil }
 
     static func run(progress: @escaping (String) -> Void, token: ProcessToken? = nil) async -> SpeedRun? {
-        guard let bin = Shell.locate("networkQuality") else { return nil }
+        guard let bin = Shell.locateSystem("networkQuality") else { return nil }
         progress("正在调用 Apple 官方网络质量测试…（约 20 秒）")
         let r = await Shell.run(bin, ["-v"], timeout: 120, token: token)
         let t = r.combined
